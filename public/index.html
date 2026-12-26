@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>P2P Fast File Share</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 600px; margin: 40px auto; padding: 0 20px; background: #111; color: #eee; }
+    .card { background: #1e1e1e; padding: 20px; border-radius: 10px; margin-bottom: 20px; }
+    input, button { padding: 10px; margin: 5px 0; border-radius: 6px; border: none; font-size: 16px; }
+    input[type="text"] { width: 65%; background: #2c2c2c; color: #fff; }
+    button { background: #0070f3; color: #fff; cursor: pointer; }
+    button:disabled { background: #444; cursor: not-allowed; }
+    progress { width: 100%; height: 20px; margin-top: 10px; }
+    .status { font-weight: bold; color: #4ade80; }
+    .speed { font-size: 0.9em; color: #9ca3af; }
+  </style>
+</head>
+<body>
+  <h2>P2P Direct File Share</h2>
+  
+  <div class="card">
+    <input type="text" id="roomId" placeholder="Enter Room ID (e.g., test123)" />
+    <button id="joinBtn">Join Room</button>
+    <p>Status: <span id="status" class="status">Disconnected</span></p>
+  </div>
+
+  <div class="card">
+    <input type="file" id="fileInput" disabled />
+    <button id="sendBtn" disabled>Send File</button>
+    <progress id="progress" value="0" max="100"></progress>
+    <p id="speed" class="speed"></p>
+    <div id="downloads"></div>
+  </div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script>
+    const socket = io();
+    let pc, dataChannel, roomId;
+    const CHUNK_SIZE = 64 * 1024; // 64 KB chunks
+
+    const statusEl = document.getElementById('status');
+    const fileInput = document.getElementById('fileInput');
+    const sendBtn = document.getElementById('sendBtn');
+    const progressEl = document.getElementById('progress');
+    const speedEl = document.getElementById('speed');
+    const downloadsEl = document.getElementById('downloads');
+
+    // Public STUN servers to help devices find each other across networks
+    const rtcConfig = {
+      iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
+    };
+
+    document.getElementById('joinBtn').onclick = () => {
+      roomId = document.getElementById('roomId').value.trim();
+      if (!roomId) return alert('Enter a room ID');
+      socket.emit('join-room', roomId);
+      statusEl.textContent = `Joined "${roomId}". Waiting for 2nd device...`;
+    };
+
+    function createPeerConnection() {
+      pc = new RTCPeerConnection(rtcConfig);
+      pc.onicecandidate = (e) => {
+        if (e.candidate) socket.emit('signal', { roomId, data: { candidate: e.candidate } });
+      };
+      pc.ondatachannel = (e) => setupDataChannel(e.channel);
+    }
+
+    function setupDataChannel(channel) {
+      dataChannel = channel;
+      dataChannel.binaryType = 'arraybuffer';
+      dataChannel.bufferedAmountLowThreshold = 256 * 1024; // 256 KB
+
+      dataChannel.onopen = () => {
+        statusEl.textContent = 'Connected! Ready to transfer directly.';
+        fileInput.disabled = false;
+        sendBtn.disabled = false;
+      };
+
+      let incomingMeta = null;
+      let receivedChunks = [];
+      let receivedBytes = 0;
+      let startTime = 0;
+
+      dataChannel.onmessage = (e) => {
+        if (typeof e.data === 'string') {
+          incomingMeta = JSON.parse(e.data);
+          receivedChunks = [];
+          receivedBytes = 0;
+          startTime = performance.now();
+          progressEl.max = incomingMeta.size;
+          statusEl.textContent = `Receiving: ${incomingMeta.name}...`;
+        } else {
+          receivedChunks.push(e.data);
+          receivedBytes += e.data.byteLength;
+          progressEl.value = receivedBytes;
+
+          const elapsed = (performance.now() - startTime) / 1000;
+          if (elapsed > 0) {
+            const mbps = (receivedBytes / (1024 * 1024)) / elapsed;
+            speedEl.textContent = `Speed: ${mbps.toFixed(2)} MB/s`;
+          }
+
+          if (receivedBytes >= incomingMeta.size) {
+            const blob = new Blob(receivedChunks);
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = incomingMeta.name;
+            a.textContent = `Download ${incomingMeta.name} (${(incomingMeta.size / (1024 * 1024)).toFixed(2)} MB)`;
+            a.style.display = 'block';
+            a.style.color = '#60a5fa';
+            a.style.marginTop = '10px';
+            downloadsEl.appendChild(a);
+            statusEl.textContent = 'Transfer complete!';
+          }
+        }
+      };
+    }
+
+    socket.on('peer-joined', async () => {
+      createPeerConnection();
+      const channel = pc.createDataChannel('fileTransfer', { ordered: true });
+      setupDataChannel(channel);
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      socket.emit('signal', { roomId, data: { sdp: pc.localDescription } });
+    });
+
+    socket.on('signal', async (data) => {
+      if (!pc) createPeerConnection();
+      if (data.sdp) {
+        await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+        if (data.sdp.type === 'offer') {
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          socket.emit('signal', { roomId, data: { sdp: pc.localDescription } });
+        }
+      } else if (data.candidate) {
+        await pc.addIceCandidate(new RTCIceCandidate(data.candidate));
+      }
+    });
+
+    sendBtn.onclick = async () => {
+      const file = fileInput.files[0];
+      if (!file || !dataChannel || dataChannel.readyState !== 'open') return;
+
+      dataChannel.send(JSON.stringify({ name: file.name, size: file.size }));
+      progressEl.max = file.size;
+      statusEl.textContent = `Sending: ${file.name}...`;
+
+      let offset = 0;
+      const startTime = performance.now();
+
+      while (offset < file.size) {
+        // Wait if WebRTC send buffer is getting full
+        if (dataChannel.bufferedAmount > 4 * 1024 * 1024) {
+          await new Promise((resolve) => {
+            dataChannel.onbufferedamountlow = () => resolve();
+          });
+        }
+
+        const slice = file.slice(offset, offset + CHUNK_SIZE);
+        const buffer = await slice.arrayBuffer();
+        dataChannel.send(buffer);
+        offset += buffer.byteLength;
+        progressEl.value = offset;
+
+        const elapsed = (performance.now() - startTime) / 1000;
+        if (elapsed > 0) {
+          const mbps = (offset / (1024 * 1024)) / elapsed;
+          speedEl.textContent = `Speed: ${mbps.toFixed(2)} MB/s`;
+        }
+      }
+      statusEl.textContent = 'File sent!';
+    };
+  </script>
+</body>
+</html>
